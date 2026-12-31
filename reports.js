@@ -8,6 +8,7 @@ const REPORTS = [
   // monthly card charge in every month that card has details for (otherwise the money would count twice)
   // (was "Cash Flow Outflow Uptoday", renamed 2026-11-17)
   { id: "outflow", title: "FC Monthly", avgPage: true, details: true, sources: ["Cash Flow", "לאומי ויזה", "ל.מאסטרקארד", "לאומי דביט"], defaultType: "out" },
+  { id: "annual", title: "Annual Overview", annual: true }, // its own sources and code: annual.js
 ];
 // "Annual Sections Cost" (CashFlow Projection V:W). Category names are matched loosely (case, spaces, "(Test)").
 const SECTIONS = [
@@ -39,6 +40,7 @@ async function loadCategoryInfo() {
   const nameCol = ds.columns.find((c) => /category|קטגורי|סיווג/i.test(c.label)) || ds.columns[0];
   const typeCol = ds.columns.find((c) => /type|סוג/i.test(c.label));
   (await loadRows(ds.id)).forEach((r, i) => {
+    if (r.data.ao) return; // a sub-category that only Annual Overview uses
     const name = r.data[nameCol?.key];
     if (name != null) info.set(norm(name), { name: String(name).trim(), type: typeCol ? typeOf(r.data[typeCol.key]) : null, order: i });
   });
@@ -295,6 +297,7 @@ async function renderReports() {
   const r = REPORTS.find((x) => x.id === rep.id);
   const head = `<div class="toolbar"><h2>Reports</h2>
     ${REPORTS.map((x) => `<button class="btn ${x.id === rep.id ? "primary" : ""}" data-report="${x.id}">${esc(x.title)}</button>`).join("")}</div>`;
+  if (r.annual) return renderAnnual(el, head);
   if (!rep.cache[r.id]) {
     el.innerHTML = head + `<p class="muted">טוען…</p>`;
     try {

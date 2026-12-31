@@ -15,7 +15,12 @@ const TOPICS = [
   { id: "mastercard", label: "טעינת ל.מאסטרקארד", table: "ל.מאסטרקארד", derive: deriveCashFlow, kind: "card" },
   // debit: same statement layout, but the bank charges every purchase on its own line (see mergeDebit in reports.js)
   { id: "debit", label: "טעינת לאומי דביט", table: "לאומי דביט", derive: deriveCashFlow, kind: "card", debit: true, number: "4045" },
+  // Annual Overview's own sources (annual.js). No kind: they are not accounts and never enter the other two reports.
+  { id: "anDetail", label: "טעינת פירוט הוצאות לפי מטרה", table: "פירוט הוצאות לפי מטרה", annual: true },
+  { id: "anControl", label: "טעינת סיכום הוצאות (לבקרה)", table: "סיכום הוצאות לפי מטרה", annual: true },
+  { id: "anIncome", label: "טעינת תקבולים לפי מקור", table: "תקבולים לפי מקור", annual: true },
 ];
+const AN_TABLES = { detail: "פירוט הוצאות לפי מטרה", control: "סיכום הוצאות לפי מטרה", income: "תקבולים לפי מקור" };
 // Until 2026-11-17 "Cash Flow Outflow Uptoday" was a table loaded from the Excel. Now its report is built from the bank +
 // card tables through Movement Mapping, and the table is deleted (once, by an admin, after a confirm).
 const RETIRED_TABLE = "Cash Flow Outflow Uptoday";
@@ -151,6 +156,150 @@ async function ensureCategories() {
   const { error: e2 } = await sb.from("dataset_rows").insert(DEFAULT_CATEGORIES.map(([c, t]) => ({ dataset_id: data.id, data: { c1: c, c2: t }, origin: "site" })));
   if (e2) console.error(e2);
   await loadDatasets();
+}
+// ---------------- Main Category: which group each sub-category belongs to (Annual Overview only) ----------------
+// A column of Category Mapping; its dropdown options are the list of groups. Sub-categories that come from the annual
+// files are added as rows flagged ao, and the other reports and dropdowns skip those rows, so nothing there changes.
+const MAIN_KEY = "main_cat", MAIN_LABEL = "Main Category";
+const SUB_RE = /category|קטגורי|סיווג/i;
+const MAIN_GROUPS = ["Food", "Staff & Payroll", "Development & Marketing", "Projects & Activities", "Vehicles & Fuel", "Rent & Facilities", "Office & Day Center Equipment"];
+const subKey = (v) => descKey(v).toLowerCase().replace(/[״“”]/g, '"').replace(/[׳’]/g, "'");
+// first suggestion only, for names that are clearly one of Uriya's examples; anything else stays unassigned
+function suggestMain(type, name) {
+  if (type !== "out") return null;
+  const s = subKey(name);
+  if (/שותפ|partner|תורמ/.test(s)) return null;
+  if (/rent\b|שכירות|מבנ/.test(s)) return "Rent & Facilities";
+  if (/ציוד|office|משרד|equipment/.test(s)) return "Office & Day Center Equipment";
+  if (/ניקיון|נקיון|cleaning/.test(s)) return null;
+  if (/^food\b|yad ?hashmona|יד השמונה|logos|מצרכים|לחם|מאפ|ארוח|\bmeals?\b|snacks|^מזון/.test(s)) return "Food";
+  if (/^wages|salar|^tax(es)?$|b[iu]tua?ch leumi|^pensi|^gifts?$|משכור|^שכר(\s+עובדים)?$|^מס(ים)?$|מס הכנסה|ביטוח לאומי|פנסי|מתנות לעובדים/.test(s)) return "Staff & Payroll";
+  if (/web ?s[ia][td]e|marketing|^media\b|^אתר|שיווק|מדיה/.test(s)) return "Development & Marketing";
+  if (/yuval|יובל|שחי|swim|פעילו|activit/.test(s)) return "Projects & Activities";
+  if (/veh[il]|\bgas\b|fuel|רכב|דלק/.test(s)) return "Vehicles & Fuel";
+  return null;
+}
+const catTable = () => state.datasets.find((d) => d.name === CATEGORIES_TABLE);
+const catCols = (ds) => ({ name: ds.columns.find((c) => c.key !== MAIN_KEY && SUB_RE.test(c.label)) || ds.columns[0], type: ds.columns.find((c) => /^\s*type\s*$|סוג/i.test(c.label)) });
+const catType = (v) => (/^\s*in|הכנס/i.test(String(v ?? "")) ? "in" : /^\s*out|הוצא/i.test(String(v ?? "")) ? "out" : null);
+async function updateRowData(id, change) { // on the row as it is now, so nobody else's edit is lost
+  const { data: row, error } = await sb.from("dataset_rows").select("*").eq("id", id).single();
+  if (error) throw error;
+  const data = { ...row.data, ...change };
+  for (const k of Object.keys(change)) if (change[k] == null || change[k] === "") delete data[k];
+  const { error: e2 } = await sb.from("dataset_rows").update({ data }).eq("id", id);
+  if (e2) throw e2;
+}
+// adds the column once, with the first suggestions already in it (rows first: a half-done run simply starts again)
+async function ensureMainCategory() {
+  const ds = catTable();
+  if (!ds || ds.columns.some((c) => c.key === MAIN_KEY)) return;
+  const C = catCols(ds);
+  for (const r of await loadRows(ds.id)) {
+    const main = r.data[MAIN_KEY] == null && suggestMain(catType(r.data[C.type?.key]), r.data[C.name.key]);
+    if (main) await updateRowData(r.id, { [MAIN_KEY]: main });
+  }
+  await saveGroups(() => MAIN_GROUPS);
+}
+// change = (current groups) -> new groups; works on the columns as they are in the database now
+async function saveGroups(change) {
+  const { data: ds, error } = await sb.from("datasets").select("*").eq("id", catTable().id).single();
+  if (error) throw error;
+  const cur = ds.columns.find((c) => c.key === MAIN_KEY);
+  const col = { ...(cur || { key: MAIN_KEY, label: MAIN_LABEL, type: "text", manual: true }), options: change(cur?.options || []) };
+  const columns = cur ? ds.columns.map((c) => (c === cur ? col : c)) : [...ds.columns, col];
+  const { error: e2 } = await sb.from("datasets").update({ columns }).eq("id", ds.id);
+  if (e2) throw e2;
+  catTable().columns = columns;
+  if (state.ds?.name === CATEGORIES_TABLE) state.ds.columns = columns;
+}
+async function loadMainCategories() {
+  const ds = catTable(), map = new Map(), rows = ds ? await loadRows(ds.id) : [], C = ds && catCols(ds);
+  for (const r of rows) {
+    const k = `${catType(r.data[C.type?.key]) || "*"}|${subKey(r.data[C.name.key])}`;
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(r);
+  }
+  const rowsOf = (type, sub) => map.get(`${type}|${subKey(sub)}`) || map.get(`*|${subKey(sub)}`) || [];
+  const used = rows.map((r) => r.data[MAIN_KEY]).filter(Boolean).map(String);
+  return { rowsOf, mainOf: (type, sub) => descKey(rowsOf(type, sub).find((r) => r.data[MAIN_KEY])?.data[MAIN_KEY]) || null,
+    groups: [...new Set([...(ds?.columns.find((c) => c.key === MAIN_KEY)?.options || []), ...used])] };
+}
+const newSubRow = (type, sub, main) => { const C = catCols(catTable()); return { [C.name.key]: sub, ...(C.type ? { [C.type.key]: type === "in" ? "Inflows" : "Outflows" } : {}), ...(main ? { [MAIN_KEY]: main } : {}), ao: 1 }; };
+async function setMainCategory(type, sub, main) {
+  const rows = (await loadMainCategories()).rowsOf(type, sub);
+  if (!rows.length) { const { error } = await sb.from("dataset_rows").insert({ dataset_id: catTable().id, data: newSubRow(type, sub, main), origin: "site" }); if (error) throw error; }
+  for (const r of rows) await updateRowData(r.id, { [MAIN_KEY]: main || null });
+}
+async function addGroup(name) { // -> the group's name, null = cancelled
+  name = descKey(name);
+  if (!name) return null;
+  const same = (g) => g.toLowerCase() === name.toLowerCase(), all = (await loadMainCategories()).groups;
+  if (all.some(same)) return all.find(same);
+  await saveGroups((g) => [...g, name]);
+  return name;
+}
+async function renameGroup(from, to) {
+  to = descKey(to);
+  if (!to || to === from) return false;
+  if ((await loadMainCategories()).groups.some((g) => g !== from && g.toLowerCase() === to.toLowerCase())) { toast(`כבר יש קבוצה בשם "${to}"`, 4000); return false; }
+  await saveGroups((g) => (g.includes(from) ? g.map((x) => (x === from ? to : x)) : [...g, to]));
+  for (const r of await loadRows(catTable().id)) if (descKey(r.data[MAIN_KEY]) === from) await updateRowData(r.id, { [MAIN_KEY]: to });
+  return true;
+}
+// purposes / sources from a loaded annual file that aren't in Category Mapping yet get a row there
+async function syncSubCategories(topic) {
+  const type = topic.table === AN_TABLES.income ? "in" : "out", src = await anFacts(topic.table, type), cats = await loadMainCategories();
+  const add = new Map();
+  for (const x of [...src.facts, ...src.open]) if (x.sub !== AN_UNKNOWN && x.why !== "חיוב מרוכז של כרטיס, לא מטרה" && !cats.rowsOf(type, x.sub).length) add.set(subKey(x.sub), x.sub);
+  if (add.size) await insertRows(catTable().id, [...add.values()].map((s) => newSubRow(type, s, suggestMain(type, s))), "site");
+  return add.size;
+}
+// create / rename groups (opened from the report and from the Category Mapping table)
+async function openGroups() {
+  let dlg = $("groups-dlg");
+  if (!dlg) { dlg = document.createElement("dialog"); dlg.id = "groups-dlg"; dlg.className = "dlg"; document.body.appendChild(dlg); }
+  const draw = async () => {
+    const { groups } = await loadMainCategories();
+    dlg.innerHTML = `<h3>קבוצות ראשיות</h3><p class="muted">שינוי שם חל על כל תתי־הקטגוריות שבקבוצה. כדי להעביר תת־קטגוריה, בחרו לה קבוצה אחרת בעמודה ${MAIN_LABEL}.</p>
+      ${groups.map((g) => `<div class="grp-row"><input type="text" value="${esc(g)}" data-from="${esc(g)}" aria-label="שם הקבוצה ${esc(g)}"><button type="button" class="btn grp-save">שמירת שם</button></div>`).join("")}
+      <div class="grp-row"><input type="text" id="grp-new" placeholder="קבוצה חדשה" aria-label="קבוצה חדשה"><button type="button" class="btn primary grp-add">הוספה</button></div>
+      <div class="dlg-actions"><button type="button" class="btn grp-close">סגירה</button></div>`;
+  };
+  dlg.onclick = async (e) => {
+    if (e.target.closest(".grp-close")) return dlg.close();
+    const b = e.target.closest(".grp-save, .grp-add");
+    if (!b) return;
+    const input = b.parentElement.querySelector("input");
+    b.disabled = true;
+    try {
+      if (b.classList.contains("grp-add")) await addGroup(input.value);
+      else if (await renameGroup(input.dataset.from, input.value)) { if (typeof ann !== "undefined") for (const t of ["in", "out"]) if (ann.open.delete(`${t}:${input.dataset.from}`)) ann.open.add(`${t}:${descKey(input.value)}`); toast("השם עודכן"); }
+      await draw();
+    } catch (err) { console.error(err); b.disabled = false; toast("השמירה נכשלה", 4000); }
+  };
+  dlg.onclose = async () => {
+    if (typeof rep !== "undefined") delete rep.cache.annual;
+    if (state.tab === "tables" && state.ds?.name === CATEGORIES_TABLE) return openDataset(state.ds.id);
+    if (state.tab === "reports") renderReports();
+  };
+  await draw();
+  dlg.showModal();
+}
+// "2026-03-01", 202603, "03/2026", "מרץ 2026", "March 26", or a month alone with a year column -> "2026-03"; null when unsure
+function periodYM(v, year) {
+  if (v == null || v === "") return null;
+  const s = String(v).trim(), ok = (y, m) => (+m >= 1 && +m <= 12 && +y >= 2000 && +y < 2100 ? `${y}-${pad(+m)}` : null);
+  const y0 = String(year ?? "").match(/^20\d\d$/)?.[0];
+  let m;
+  if ((m = s.match(/^(20\d\d)[-/.]?(\d\d)$/)) || (m = s.match(/^(20\d\d)-(\d\d)-\d\d/)) || (m = s.match(/^(20\d\d)[-/.](\d)$/))) return ok(m[1], m[2]);
+  if ((m = s.match(/^(\d{1,2})\s*[-/.]\s*(20\d\d)$/))) return ok(m[2], m[1]);
+  if (/^\d{1,2}$/.test(s)) return y0 ? ok(y0, s) : null;
+  const found = [...new Set(s.split(/[\s\-–/,.'׳]+/).map((w) => monthOf(w.replace(/^ב(?=[א-ת]{3})/, ""))).filter(Boolean))];
+  if (found.length !== 1) return null; // no month, or a range of months
+  const ys = s.match(/20\d\d/g) || (s.match(/(?:^|[\s\-/.'׳])(\d\d)$/)?.[1] ? [`20${s.slice(-2)}`] : null);
+  if (ys && new Set(ys).size > 1) return null;
+  return ys ? ok(ys[0], found[0]) : y0 ? ok(y0, found[0]) : null;
 }
 // Until 2026-11-17 the bank/card tables had a hand-picked "Category" column (manual = kept when the period is reloaded).
 // It moved to Movement Mapping; this describes the old column so the migration can find it.
@@ -359,9 +508,15 @@ const hasCol = (t, re, type) => t.columns.some((c) => re.test(c.label) && (!type
 const isBank = (t) => hasCol(t, /תאריך|date/i) && hasCol(t, /חובה|debit/i) && hasCol(t, /זכות|credit/i) && hasCol(t, /יתרה|balance/i);
 // credit card statement: dates + amounts (charge/transaction), no running bank balance and no debit/credit pair
 const isCard = (t) => !isBank(t) && t.columns.some((c) => c.type === "date") && hasCol(t, /סכום|חיוב|amount|charge/i)
-  && !hasCol(t, /^\s*month\s*$|חודש/i) && !hasCol(t, CAT_RE);
+  && !hasCol(t, /^\s*month\s*$|חודש/i) && !hasCol(t, CAT_RE) && !hasCol(t, /מטרה/);
 const CARD_RULE = { test: isCard, need: "תאריך עסקה וסכום חיוב (קובץ פירוט עסקאות של כרטיס אשראי, בלי עמודת יתרה)" };
+const AMOUNT_RE = /סכום|amount|ש["״']ח|₪|nis|ils|סה["״']כ|total/i;
+// "פירוט" / "סיכום" in the sheet's name (or, when it says neither, in the file's name): the two must not be swapped
+const saysOnly = (t, word, other) => { const s = [t.sheet, t.file].find((x) => /פירוט|סיכום/.test(x || "")) || ""; return !s.includes(other) || s.includes(word); };
 const FILE_RULES = {
+  anDetail: { test: (t) => !isBank(t) && hasCol(t, /מטרה|purpose/i) && hasCol(t, AMOUNT_RE) && (hasCol(t, /תקופ|period|חודש|month/i) || t.columns.some((c) => c.type === "date")) && saysOnly(t, "פירוט", "סיכום"), need: "מטרה, תקופה (חודש ושנה) וסכום. רק גיליון הפירוט, לא הסיכום" },
+  anControl: { test: (t) => !isBank(t) && (hasCol(t, /מטרה|purpose/i) || t.matrix) && (hasCol(t, AMOUNT_RE) || t.columns.filter((c) => monthOf(c.label)).length >= 3) && saysOnly(t, "סיכום", "פירוט"), need: "מטרה וסכום (או עמודה לכל חודש). רק גיליון הסיכום, לא הפירוט" },
+  anIncome: { test: (t) => !isBank(t) && !hasCol(t, /מטרה|purpose/i) && hasCol(t, /מקור(?!י)|source|תורם|משלם|donor|payer/i) && hasCol(t, AMOUNT_RE), need: "מקור, תאריך או תקופה, וסכום" },
   cashflow: { test: isBank, need: "תאריך, בחובה, בזכות, יתרה בש\"ח (קובץ תנועות עו\"ש מהבנק)" },
   visa: CARD_RULE,
   mastercard: CARD_RULE,
@@ -670,6 +825,16 @@ $("upload-file").addEventListener("change", async (e) => {
     const mx = asMatrix(t);
     if (mx) { t.matrix = mx; t.year = yearFromName(file.name); t.columns = MATRIX_COLS.map((c) => ({ ...c })); t.rows = matrixRows(mx, t.year); }
   }
+  for (const [name, t] of Object.entries(upload.tables)) {
+    t.sheet = name; t.file = file.name;
+    // annual files: when the months in the rows carry no year, the year in the sheet's / file's title goes into a "שנה" column
+    if (!upload.topic?.annual || !t.rows.length || t.columns.some((c) => /^\s*(שנה|year)\s*$/i.test(c.label))) continue;
+    const pc = t.columns.find((c) => /תקופ|period|חודש|month/i.test(c.label) && !/תשלום|חיוב|payment|charge/i.test(c.label));
+    const y = [name, file.name].map((s) => [...new Set(s.match(/20\d{2}(?!\d)/g) || [])]).find((a) => a.length === 1)?.[0];
+    if (!y || (pc && t.rows.some((r) => periodYM(r[pc.key])))) continue;
+    if (!pc && upload.topic.id !== "anControl") continue;
+    const key = nextKey(t.columns); t.columns.push({ key, label: "שנה", type: "number" }); t.rows.forEach((r) => { r[key] = Number(y); });
+  }
   Object.values(upload.tables).forEach((t) => { t.fits = fitsOf(t); t.kind = isBank(t) ? "bank" : isCard(t) ? "card" : null; }); // before our own columns are added
   // name + Category columns for any file that fits a subject with a derive rule (the account question may still change the subject)
   if (upload.topic?.derive) Object.values(upload.tables).forEach((t) => { if (t.fits.some((id) => TOPICS.find((x) => x.id === id)?.derive)) deriveCashFlow(t); });
@@ -805,6 +970,8 @@ async function planSheet(el, i, t) {
     return;
   }
   const m = mapToTable(ds, t);
+  // annual files: rows may have no payment date, so replacing "by dates" would leave them behind and count them twice
+  if ((upload.topic || topicOf(ds))?.annual) m.dateKey = null;
   // loading into an existing table: most of the file's columns must already be there
   const fileLabels = t.columns.filter((c) => !c.manual && c.label !== NAME_LABEL).map((c) => c.label);
   const shared = fileLabels.filter((l) => ds.columns.some((c) => c.label === l)).length;
@@ -911,6 +1078,8 @@ $("upload-go").addEventListener("click", async () => {
     if (jobs.some((el) => topicOf(el.plan.ds)?.kind || (el.plan.mode === "new" && upload.topic?.kind))) {
       try { mm = await syncMovementMapping(); await loadDatasets(); } catch (e) { console.error(e); }
     }
+    const annualTopic = upload.topic?.annual ? upload.topic : jobs.map((el) => topicOf(el.plan.ds)).find((tp) => tp?.annual);
+    if (annualTopic && annualTopic.id !== "anControl") { try { await syncSubCategories(annualTopic); await loadDatasets(); } catch (e) { console.error(e); } }
     toast(mm?.added ? `הקובץ נטען בהצלחה. ${mm.added} תיאורי תנועה חדשים נוספו ל-${MOVEMENT_TABLE}, צריך לבחור להם קטגוריה.` : "הקובץ נטען בהצלחה", mm?.added ? 7000 : 3000);
     if (jobs.length === 1 && lastId) await openDataset(lastId); else { state.ds = null; render(); }
   } catch (err) {
@@ -982,7 +1151,7 @@ async function loadLookups(ds) {
     const src = state.datasets.find((d) => d.name === c.lookup);
     if (!src) { state.lookups[c.lookup] = null; continue; }
     const col = src.columns.find((x) => /category|קטגורי|סיווג/i.test(x.label)) || src.columns[0];
-    const rows = col ? await loadRows(src.id) : [];
+    const rows = col ? (await loadRows(src.id)).filter((r) => !r.data.ao) : []; // ao: Annual Overview only
     state.lookups[c.lookup] = [...new Set(rows.map((r) => r.data[col.key]).filter((v) => v != null).map(String))];
   }
 }
@@ -1057,6 +1226,7 @@ function renderTables() {
       <button class="btn primary" id="btn-add-row">+ שורה</button>
       <button class="btn" id="btn-add-col">+ עמודה</button>
       <button class="btn" id="btn-dl">⬇ אקסל</button>
+      ${ds.name === CATEGORIES_TABLE ? `<button class="btn" id="btn-groups">קבוצות ראשיות</button>` : ""}
       ${topicOf(ds)?.derive ? `<button class="btn" id="btn-derive" title="ממלא את עמודת &quot;שם&quot; בשורות שבהן היא ריקה">🔄 חילוץ שמות</button>` : ""}
       <button class="btn" id="btn-rename">שינוי שם</button>
       ${mc ? `<button class="btn" id="btn-view-matrix">▦ תצוגת מטריצה</button>` : ""}
@@ -1330,6 +1500,7 @@ function startEdit(rowId, col) {
 $("view-tables").addEventListener("click", async (e) => {
   const t = e.target;
   if (t.closest("#btn-upload")) return openUpload();
+  if (t.closest("#btn-groups")) return openGroups();
   const mcell = t.closest("td.mcell"); if (mcell && !mcell.querySelector("input")) return startMatrixEdit(mcell);
   if (t.closest("#btn-view-rows")) { state.view = "rows"; return render(); }
   if (t.closest("#btn-view-matrix")) { state.view = "matrix"; return render(); }
@@ -1548,6 +1719,7 @@ async function start() {
   try {
     await Promise.all([loadDatasets(), isAdmin ? loadUsers() : null]);
     await ensureCategories();
+    try { await ensureMainCategory(); } catch (e) { console.error(e); toast("הוספת Main Category נכשלה, נסו לרענן", 6000); }
     await ensureAccounts();
     await loadAccounts();
     let moved = null;
