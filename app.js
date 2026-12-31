@@ -13,6 +13,8 @@ const TOPICS = [
   // the bank shows one total charge per card; the card files hold the details -> separate tables, never mixed into Cash Flow
   { id: "visa", label: "טעינת לאומי ויזה", table: "לאומי ויזה", derive: deriveCashFlow, kind: "card" },
   { id: "mastercard", label: "טעינת ל.מאסטרקארד", table: "ל.מאסטרקארד", derive: deriveCashFlow, kind: "card" },
+  // debit: same statement layout, but the bank charges every purchase on its own line (see mergeDebit in reports.js)
+  { id: "debit", label: "טעינת לאומי דביט", table: "לאומי דביט", derive: deriveCashFlow, kind: "card", debit: true, number: "4045" },
 ];
 // Until 2026-11-17 "Cash Flow Outflow Uptoday" was a table loaded from the Excel. Now its report is built from the bank +
 // card tables through Movement Mapping, and the table is deleted (once, by an admin, after a confirm).
@@ -22,7 +24,7 @@ async function retireOutflowTable() {
   if (!ds || !isAdmin) return;
   try { if (localStorage.getItem("mb_keep_outflow_table")) return; } catch {}
   const n = state.counts[ds.id] ?? 0;
-  if (!confirm(`הדוח FC Monthly (לשעבר Cash Flow Outflow Uptoday) נבנה עכשיו מחשבון הבנק ומשני הכרטיסים (לפי Movement Mapping).\n\nלמחוק את הטבלה "${RETIRED_TABLE}" (${n} שורות)? אין דרך חזרה.\n(ביטול = להשאיר אותה, בלי לשאול שוב)`)) {
+  if (!confirm(`הדוח FC Monthly (לשעבר Cash Flow Outflow Uptoday) נבנה עכשיו מחשבון הבנק ומהכרטיסים (לפי Movement Mapping).\n\nלמחוק את הטבלה "${RETIRED_TABLE}" (${n} שורות)? אין דרך חזרה.\n(ביטול = להשאיר אותה, בלי לשאול שוב)`)) {
     try { localStorage.setItem("mb_keep_outflow_table", "1"); } catch {}
     return;
   }
@@ -43,15 +45,22 @@ const DEFAULT_CATEGORIES = [
   ["Bank", "Outflows"], ["bookkeeping", "Outflows"], ["Development and Marketing Webside", "Outflows"], ["Lawer", "Outflows"],
   ["Media", "Outflows"], ["Project Yuval", "Outflows"], ["Kredit Card Visa", "Outflows"], ["Kredit Card Mastercard", "Outflows"],
 ];
-// ---------------- accounts: the bank account + the 2 credit cards, each with the number its files must carry ----------------
+// ---------------- accounts: the bank account + the cards, each with the number its files must carry ----------------
 // Kept in a small "Accounts" table (editable on the site). The number is learned on the first confirmed upload.
 const ACCOUNTS_TABLE = "Accounts";
 const ACCOUNT_COLS = [{ key: "c1", label: "table", type: "text" }, { key: "c2", label: "name", type: "text" }, { key: "c3", label: "number", type: "text" }];
 async function ensureAccounts() {
-  if (state.datasets.some((d) => d.name === ACCOUNTS_TABLE)) return;
+  const newRow = (tp) => ({ c1: tp.table, c2: tp.kind === "bank" ? "חשבון בנק לאומי" : tp.table, ...(tp.number ? { c3: tp.number } : {}) });
+  const ds = state.datasets.find((d) => d.name === ACCOUNTS_TABLE);
+  if (ds) { // a subject added to the site later gets its row here
+    const have = new Set((await loadRows(ds.id)).map((r) => r.data.c1));
+    const add = TOPICS.filter((tp) => tp.kind && !have.has(tp.table)).map(newRow);
+    if (add.length) { await insertRows(ds.id, add, "site"); await loadDatasets(); }
+    return;
+  }
   const { data, error } = await sb.from("datasets").insert({ name: ACCOUNTS_TABLE, columns: ACCOUNT_COLS, source_file: null }).select().single();
   if (error) { if (error.code !== "23505") console.error(error); return; }
-  const rows = TOPICS.filter((tp) => tp.kind).map((tp) => ({ c1: tp.table, c2: tp.kind === "bank" ? "חשבון בנק לאומי" : tp.table }));
+  const rows = TOPICS.filter((tp) => tp.kind).map(newRow);
   const { error: e2 } = await sb.from("dataset_rows").insert(rows.map((d) => ({ dataset_id: data.id, data: d, origin: "site" })));
   if (e2) console.error(e2);
   await loadDatasets();
@@ -235,7 +244,11 @@ async function syncMovementMapping(carry = false) {
   put({ key: MM.lastAmt, label: "סכום תנועה אחרון", type: "number" }, MM.desc);
   put({ key: MM.lastDate, label: "תאריך תנועה אחרונה", type: "date" }, MM.lastAmt);
   if ([...add, ...fill.map((f) => f.data)].some((d) => d[MM.prev] != null)) put({ key: MM.prev, label: "קטגוריות קודמות", type: "text" }, want[want.length - 1].key);
-  if (want.length !== ds.columns.length) {
+  // the account dropdown lists every account, also one added to the site later
+  const names = accountTopics().map((tp) => accountOf(tp).name), ai = want.findIndex((c) => c.key === MM.acc);
+  const newNames = want[ai]?.options ? names.filter((n) => !want[ai].options.includes(n)) : [];
+  if (newNames.length) want[ai] = { ...want[ai], options: [...want[ai].options, ...newNames] };
+  if (want.length !== ds.columns.length || newNames.length) {
     const { error } = await sb.from("datasets").update({ columns: want }).eq("id", ds.id);
     if (error) throw error;
     ds.columns = want;
@@ -352,6 +365,7 @@ const FILE_RULES = {
   cashflow: { test: isBank, need: "תאריך, בחובה, בזכות, יתרה בש\"ח (קובץ תנועות עו\"ש מהבנק)" },
   visa: CARD_RULE,
   mastercard: CARD_RULE,
+  debit: CARD_RULE,
   outflow: {
     test: (t) => !isBank(t) && hasCol(t, CAT_RE) && (hasCol(t, /month|חודש/i) || t.columns.some((c) => c.type === "date")) && hasCol(t, /amount|סכום|חובה|זכות|outflow|הוצא/i),
     need: "category, חודש או תאריך, וסכום (category / month / type / amountNIS)",
@@ -365,7 +379,7 @@ function wrongPlace(t, topic) {
   // bank file into a card, or a card file into the bank: say it in those words
   if (topic.kind && t.kind && t.kind !== topic.kind) {
     const other = TOPICS.find((tp) => tp.kind && tp.kind !== topic.kind);
-    return `זה קובץ של <b>${KIND_NAME[topic.kind === "card" ? "bank" : "card"]}</b>, ולא של ${KIND_NAME[topic.kind]}. טענו אותו בריבוע של ${esc(other.table)}${topic.kind === "bank" ? " או של הכרטיס השני" : ""}.`;
+    return `זה קובץ של <b>${KIND_NAME[topic.kind === "card" ? "bank" : "card"]}</b>, ולא של ${KIND_NAME[topic.kind]}. טענו אותו בריבוע של ${esc(other.table)}${topic.kind === "bank" ? " או של כרטיס אחר" : ""}.`;
   }
   const other = TOPICS.find((tp) => t.fits.includes(tp.id));
   if (other) return `הקובץ הזה נראה כמו קובץ של <b>${esc(other.table)}</b>, לא של ${esc(topic.table)}. השתמשו בכפתור "${esc(other.label)}".`;
@@ -1017,7 +1031,7 @@ function renderTables() {
       <div class="acct-tiles">${TOPICS.filter((tp) => tp.kind).map((tp) => {
         const acc = accountOf(tp), d = state.datasets.find((x) => x.name === tp.table);
         return `<div class="card acct k-${tp.kind}">
-          <div class="acct-kind">${tp.kind === "bank" ? "🏦 תנועות בנק" : "💳 כרטיס אשראי"}</div>
+          <div class="acct-kind">${tp.kind === "bank" ? "🏦 תנועות בנק" : tp.debit ? "💳 כרטיס דביט" : "💳 כרטיס אשראי"}</div>
           <h3>${esc(acc.name || tp.table)}</h3>
           <div class="acct-num">${acc.number ? esc(numberLabel(tp.kind, acc.number)) : `<span class="muted">המספר יזוהה בטעינה הבאה</span>`}</div>
           <div class="muted">${d ? `${state.counts[d.id] ?? 0} שורות · עודכן ${fmtDate(d.updated_at)}` : "עדיין לא נטען"}</div>

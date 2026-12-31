@@ -4,10 +4,10 @@
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const REPORTS = [
   { id: "cashflow", title: "Monthly I&O Cycle", table: "Cash Flow", defaultType: "out" }, // report renamed 2026-11-17; the table stays "Cash Flow"
-  // built from the bank + both cards (categories from Movement Mapping); the card details replace the bank's single
+  // built from the bank + the cards (categories from Movement Mapping); the card details replace the bank's single
   // monthly card charge in every month that card has details for (otherwise the money would count twice)
   // (was "Cash Flow Outflow Uptoday", renamed 2026-11-17)
-  { id: "outflow", title: "FC Monthly", avgPage: true, details: true, sources: ["Cash Flow", "לאומי ויזה", "ל.מאסטרקארד"], defaultType: "out" },
+  { id: "outflow", title: "FC Monthly", avgPage: true, details: true, sources: ["Cash Flow", "לאומי ויזה", "ל.מאסטרקארד", "לאומי דביט"], defaultType: "out" },
 ];
 // "Annual Sections Cost" (CashFlow Projection V:W). Category names are matched loosely (case, spaces, "(Test)").
 const SECTIONS = [
@@ -87,21 +87,54 @@ async function loadFacts(r) {
   const main = parts[0];
   if (!r.sources) return { ...main, cats };
   // card details replace the bank's charge line for that card, month by month (only where the card has details)
-  const cardMonths = new Map(parts.slice(1).filter(Boolean).map((p) => [p.ds.name, new Set(p.facts.map((x) => x.ym))]));
-  const facts = [
+  // (a debit card is charged purchase by purchase, so it is paired line by line instead: mergeDebit)
+  const cards = parts.slice(1).filter((p) => p && !p.debit), debits = parts.filter((p) => p?.debit);
+  const cardMonths = new Map(cards.map((p) => [p.ds.name, new Set(p.facts.map((x) => x.ym))]));
+  let facts = [
     ...main.facts.filter((x) => !(x.card && cardMonths.get(x.card)?.has(x.ym))),
-    ...parts.slice(1).filter(Boolean).flatMap((p) => p.facts),
+    ...cards.flatMap((p) => p.facts),
   ];
-  return { ...main, facts, cats, hasNames: parts.some((p) => p?.hasNames), merged: true,
+  const unpaired = [];
+  for (const p of debits) facts = mergeDebit(facts, p, main, unpaired);
+  return { ...main, facts, cats, hasNames: parts.some((p) => p?.hasNames), merged: true, unpaired,
     missing: names.filter((n, i) => !dss[i]) };
+}
+// Debit card: the bank has one line per purchase, a few days after it and usually in the month before the statement's
+// month. So each purchase in the statement is paired with its bank line (same amount; same purchase date when the bank
+// gives it, else posted within 10 days): the bank keeps the month and the money, the statement gives business + category.
+// A purchase without a bank line counts only where the bank data doesn't reach yet; otherwise it goes to `unpaired`
+// (the bank already holds all the money that left the account, so adding it could count it twice).
+function mergeDebit(facts, p, main, unpaired) {
+  const cents = (x) => Math.round((x.type === "in" ? -x.amt : x.amt) * 100);
+  const dayNo = (s) => Date.parse(String(s).slice(0, 10)) / 864e5;
+  const bank = facts.filter((x) => x.card === p.ds.name);
+  const pair = new Map(), left = [];
+  const byDay = [...p.facts].sort((a, b) => dayNo(a.det.day) - dayNo(b.det.day));
+  const claim = (list, fits) => list.filter((x) => {
+    const hit = bank.find((b) => !pair.has(b) && cents(b) === cents(x) && fits(b, dayNo(x.det.day)));
+    if (hit) pair.set(hit, x);
+    return !hit;
+  });
+  // exact purchase dates first, so a loose match never takes a line that belongs to another purchase
+  const rest = claim(claim(byDay, (b, d) => b.buy && dayNo(b.buy) === d), (b, d) => !b.buy && dayNo(b.det.day) >= d && dayNo(b.det.day) - d <= 10);
+  // what the bank data covers (minus 5 days: late purchases may not be posted yet). While the table still holds swapped
+  // day/month dates its range is wrong, so the purchase dates written in the debit lines are used instead.
+  const buys = bank.filter((b) => b.buy).map((b) => dayNo(b.buy));
+  const range = main.swapped ? buys.length && [Math.min(...buys), Math.max(...buys)] : main.tl && tlRange(main.tl).map((d, i) => dayNo(d) - i * 5);
+  for (const x of rest) (range && dayNo(x.det.day) >= range[0] && dayNo(x.det.day) <= range[1] ? unpaired : left).push(x);
+  return [...facts.map((b) => {
+    const x = pair.get(b);
+    return x ? { ...x, ym: b.ym, cat: x.cat === UNCAT ? b.cat : x.cat } : b;
+  }), ...left];
 }
 async function tableFacts(r, ds, cats, mmap) {
   const rows = await loadRows(ds.id);
+  const debitCard = !!topicOf(ds)?.debit;
   const acct = topicOf(ds)?.kind; // bank / card table: the category comes from Movement Mapping by the movement's description
   const cols = ds.columns;
   const moveCol = acct ? movementCol(ds) : null, moveCats = mmap?.get(ds.name) || new Map();
   const catCol = acct ? null : cols.find((c) => CAT_RE.test(c.label));
-  const monthCol = acct === "card" ? periodCol(cols) : cols.find((c) => /^\s*month\s*$|חודש/i.test(c.label)); // card: the statement month
+  const monthCol = debitCard ? null : acct === "card" ? periodCol(cols) : cols.find((c) => /^\s*month\s*$|חודש/i.test(c.label)); // card: the statement month
   const amountCol = acct === "card" ? cols.find((c) => /סכום\s*ה?חיוב|charge/i.test(c.label)) || cols.find((c) => /סכום|amount/i.test(c.label) && c.type === "number")
     : cols.find((c) => /amount|סכום/i.test(c.label));
   const typeCol = acct ? null : cols.find((c) => /^\s*type\s*$|סוג/i.test(c.label));
@@ -122,7 +155,10 @@ async function tableFacts(r, ds, cats, mmap) {
     const ym = toYM(monthCol ? d[monthCol.key] : dateCol && d[dateCol.key]);
     const label = [name !== NONAME && name, desc != null && descKey(desc) !== descKey(name) && desc].filter(Boolean).join(" · ") || NONAME;
     const card = cardOf(desc);
-    const add = (type, amt) => { if (ym && amt) facts.push({ ym, cat, type, amt, name, card, det: { day: dateCol ? d[dateCol.key] : null, label, amt } }); };
+    // the bank's extended text of a debit line: "מתאריך 28/10/26 12:46 בכרטיס המסתיים ב-4045 ..." -> the purchase date
+    const bm = card && cols.map((c) => String(d[c.key] ?? "").match(/מתאריך\s+(\d\d)\/(\d\d)\/(\d\d)(?!\d)/)).find(Boolean);
+    const buy = bm ? `20${bm[3]}-${bm[2]}-${bm[1]}` : null;
+    const add = (type, amt) => { if (ym && amt) facts.push({ ym, cat, type, amt, name, card, buy, det: { day: dateCol ? d[dateCol.key] : null, label, amt } }); };
     if (debit || credit) { // bank style: separate debit / credit columns
       add("in", Number(credit && d[credit.key]) || 0);
       add("out", Number(debit && d[debit.key]) || 0);
@@ -137,7 +173,7 @@ async function tableFacts(r, ds, cats, mmap) {
   }
   const tl = dateCol && balCol ? balanceTimeline(ds, rows, dateCol, balCol, debit, credit) : null;
   const swapped = balCol ? findSwappedDates(ds, rows).length : 0; // dates stored with day/month swapped (old XLS reads)
-  return { facts, tl, hasNames: !!nameCol, rows: rows.length, swapped, ds, mapped: !!acct };
+  return { facts, tl, hasNames: !!nameCol, rows: rows.length, swapped, ds, mapped: !!acct, debit: debitCard };
 }
 
 // facts for one year -> matrix
@@ -303,7 +339,7 @@ async function renderReports() {
       <button class="btn primary" id="rep-fix-dates">🛠 תיקון התאריכים</button></div>` : ""}
     ${M.mismatch.length ? `<p class="warn">⚠ בחודשים ${M.mismatch.map((x) => `${MONTHS[x.i]} (הפרש ${money(x.diff)})`).join(", ")} התנועות בטבלה לא מסתכמות ליתרה של הבנק. ייתכן שיש שורות כפולות או חסרות (למשל קובץ שנטען פעמיים עם "הוספה בלבד"). היתרות בדוח לקוחות מהבנק עצמו.</p>` : ""}
     ${uncats ? `<p class="warn">⚠ ${money(uncats)} ₪ בשנה הזאת בלי Category (שורת Uncategorized). אפשר לסווג אותן בטבלה ${esc(f.mapped ? MOVEMENT_TABLE : r.table)}${f.mapped ? " (קטגוריה לכל תאור תנועה)" : ""}.</p>` : ""}
-    ${f.merged ? `<p class="muted">מקור: ${r.sources.map((n) => esc(n === "Cash Flow" ? accountOf(TOPICS.find((t) => t.table === n)).name : n)).join(" + ")}. פירוט הכרטיס מחליף את שורת החיוב של הכרטיס בבנק בכל חודש שיש לכרטיס פירוט, והוא נספר לפי תקופת החיוב.${f.missing.length ? ` עדיין לא נטען: ${f.missing.map(esc).join(", ")}.` : ""} ריחוף מעל תא מציג את התנועות שלו.</p>` : ""}
+    ${f.merged ? `<p class="muted">מקור: ${r.sources.map((n) => esc(n === "Cash Flow" ? accountOf(TOPICS.find((t) => t.table === n)).name : n)).join(" + ")}. פירוט הכרטיס מחליף את שורת החיוב של הכרטיס בבנק בכל חודש שיש לכרטיס פירוט, והוא נספר לפי תקופת החיוב. בדביט כל קנייה מותאמת לשורה שלה בבנק ונספרת בחודש החיוב בבנק.${f.unpaired.length ? ` ${f.unpaired.length} עסקאות דביט (${money(f.unpaired.reduce((s, x) => s + x.amt, 0))} ₪) לא נמצאו בתנועות הבנק ולכן לא נספרו: ${f.unpaired.slice(0, 5).map((x) => `${esc(x.det.label)} ${money(x.amt)}`).join(", ")}${f.unpaired.length > 5 ? "…" : ""}.` : ""}${f.missing.length ? ` עדיין לא נטען: ${f.missing.map(esc).join(", ")}.` : ""} ריחוף מעל תא מציג את התנועות שלו.</p>` : ""}
     <div class="report-grid" dir="ltr">
       <div class="table-wrap"><table class="data report"><thead><tr><th class="lbl">Category</th>${MONTHS.map((m) => `<th>${m}</th>`).join("")}<th>Total</th></tr></thead><tbody>
         ${balRow("Opening bank balance", M.open)}
